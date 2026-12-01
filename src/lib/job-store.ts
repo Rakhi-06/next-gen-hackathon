@@ -41,6 +41,105 @@ export function listJobs(): PipelineJobState[] {
   );
 }
 
+export async function executePipelineSync(params: {
+  projectName: string;
+  files: ProjectFile[];
+  isDemoProject: boolean;
+  mode: "analyze" | "migrate" | "full";
+  existingAnalysis?: PipelineJobState["analysis"];
+}): Promise<PipelineJobState> {
+  const id = `job_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+  const statuses = defaultStepStatuses();
+  const logs: PipelineJobState["logs"] = [
+    {
+      timestamp: nowIso(),
+      step: params.mode === "migrate" ? 4 : 2,
+      message: `Pipeline job ${id} executed for ${params.projectName} (${params.files.length} files).`,
+      level: "info",
+    },
+  ];
+
+  const analysis =
+    params.mode === "migrate" && params.existingAnalysis
+      ? params.existingAnalysis
+      : analyzeProjectFiles(params.files, params.projectName, params.isDemoProject);
+
+  statuses[2] = "completed";
+  statuses[3] = "completed";
+  logs.push(
+    {
+      timestamp: nowIso(),
+      step: 2,
+      message: `Detected ${analysis.detectedApisCount} API references (${analysis.breakingCount} breaking) across ${analysis.totalFiles} files.`,
+      level: "success",
+    },
+    {
+      timestamp: nowIso(),
+      step: 3,
+      message: `Risk score computed: ${analysis.riskAssessment.overallScore}/100 (${analysis.riskAssessment.level}).`,
+      level: analysis.riskAssessment.overallScore >= 60 ? "warn" : "success",
+    }
+  );
+
+  if (params.mode === "analyze") {
+    const job: PipelineJobState = {
+      id,
+      status: "completed",
+      activeStep: 3,
+      progress: 100,
+      stageLabel: "Analysis & Risk Assessment completed",
+      stepStatuses: statuses,
+      logs,
+      analysis,
+      startedAt: nowIso(),
+      updatedAt: nowIso(),
+    };
+    jobsMap.set(id, job);
+    return job;
+  }
+
+  const provider = getActiveMigrationProvider();
+  const migration = await provider.migrate(params.files, {
+    targetMigration: "Payment API v1 → Payment API v2",
+  });
+  statuses[4] = "completed";
+  logs.push({
+    timestamp: nowIso(),
+    step: 4,
+    message: `Migration generated: ${migration.filesModified} file(s) modified (${migration.totalRulesApplied} rules applied).`,
+    level: "success",
+  });
+
+  const validation = runDeterministicValidation(migration);
+  const hasFailures = validation.failed > 0;
+  statuses[5] = hasFailures ? "failed" : "completed";
+  logs.push({
+    timestamp: nowIso(),
+    step: 5,
+    message: validation.summary,
+    level: hasFailures ? "error" : "success",
+  });
+
+  const job: PipelineJobState = {
+    id,
+    status: "completed",
+    activeStep: hasFailures ? 5 : 6,
+    progress: 100,
+    stageLabel: hasFailures
+      ? `Validation failed (${validation.failed} failed check(s)) — Manual review required at Step 05`
+      : `Validation complete (${validation.passed}/${validation.totalChecks} checks passed) — Ready for Review`,
+    stepStatuses: statuses,
+    logs,
+    analysis,
+    migration,
+    validation,
+    startedAt: nowIso(),
+    updatedAt: nowIso(),
+  };
+  jobsMap.set(id, job);
+  return job;
+}
+
 /**
  * Starts a genuine server-side asynchronous pipeline execution.
  * Client polls GET /api/jobs/[id]; switching viewingStep on the client never interrupts this job.
